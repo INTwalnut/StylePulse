@@ -10,6 +10,8 @@
 
 <p align="center"><sub>业务链路 → 限界上下文 → DDD 六层 → 技术底座；可交互版本：<code>docs/architecture.html</code>（本地浏览器打开）</sub></p>
 
+业务方案见 [docs/01-business-case.md](docs/01-business-case.md)，技术设计见 [docs/02-technical-design.md](docs/02-technical-design.md)，代码规范见 [AGENTS.md](AGENTS.md)。
+
 
 ---
 

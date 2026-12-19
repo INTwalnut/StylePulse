@@ -91,6 +91,6 @@ python scripts/smoke.py
 
 基于 Spring Boot 3、Vue 3 和 TypeScript 实现从销量录入、款式诊断到返单审批及产能确认的业务流程。使用 Pinia 管理工作台数据，结合 ECharts 展示销量趋势，复用 Redis 分桶统计、RoaringBitmap 规则匹配和 Lua 产能预占。为库存及规则编辑加入版本校验，通过 MockMvc 与浏览器自动化验证重复录入、尺码总量、审批下发和产能不足等场景。
 
-请按个人实际参与范围调整表述。历史设计及简历示例中的业务规模、性能百分比不代表本版本实测结果。
+请按个人实际参与范围调整表述。历史设计中提到的业务规模、性能百分比不代表本版本实测结果。
 
 更多资料见 [后端模块及 API](BACKEND.md) 和 [业务方案](docs/01-business-case.md)。
