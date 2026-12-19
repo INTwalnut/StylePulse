@@ -51,7 +51,8 @@ public class ReplenishCalculateDomainServiceImpl implements ReplenishCalculateDo
             }
 
             // 优先级降序：特殊品类的高优先规则先赢
-            rules.sort(Comparator.comparingInt(ReplenishRuleAggregate::priorityValue).reversed());
+            rules.sort(Comparator.comparingInt(ReplenishRuleAggregate::priorityValue).reversed()
+                    .thenComparing(ReplenishRuleAggregate::getId));
 
             for (ReplenishRuleAggregate rule : rules) {
                 if (rule.matchStyle(param.getMatchStyleParam())) {

@@ -1,0 +1,7 @@
+spring:
+  sql:
+    init:
+      data-locations: classpath:db/data.sql,classpath:db/demo.sql
+stylepulse:
+  factory:
+    mock-success: true

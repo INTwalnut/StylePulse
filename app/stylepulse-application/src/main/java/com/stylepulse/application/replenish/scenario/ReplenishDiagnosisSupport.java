@@ -69,6 +69,11 @@ public class ReplenishDiagnosisSupport {
         }
         int windowSales = windowSalesResult.getData() == null ? 0 : windowSalesResult.getData();
 
+        return diagnose(style, windowSales);
+    }
+
+    /** 工作台从趋势桶提取同一时刻的窗口销量，避免二次读 Redis 时出现偏差。 */
+    ResultDO<DiagnosisInternalDTO> diagnose(StyleAggregate style, int windowSales) {
         // 2. 算健康度（纯计算，无副作用）
         StockHealthParam healthParam = new StockHealthParam();
         healthParam.setFirstOrderQty(style.getFirstOrderQty());
@@ -107,7 +112,9 @@ public class ReplenishDiagnosisSupport {
 
         ResultDO<CalculateQtyResult> calcResult = replenishCalculateDomainService.calculateQty(calcParam);
         if (!calcResult.isSuccess()) {
-            // 未命中规则是可解释的结果，不要让上层当异常处理
+            if (!"RULE_NOT_MATCHED".equals(calcResult.getCode())) {
+                return ResultDO.buildFailResult(calcResult.getCode(), calcResult.getMsg());
+            }
             dto.setMatched(false);
             dto.setQty(0);
             dto.setReason(calcResult.getMsg());

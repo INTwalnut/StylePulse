@@ -154,7 +154,8 @@ public class ReplenishDecisionRepositoryImpl implements ReplenishDecisionReposit
             }
         }
         // 同款多轮时，取最近一轮
-        wrapper.orderByDesc(ReplenishDecisionPO::getRound).last("LIMIT " + Math.max(1, limit));
+        if (query != null && query.getStyleId() != null) wrapper.orderByDesc(ReplenishDecisionPO::getRound);
+        wrapper.orderByDesc(ReplenishDecisionPO::getId).last("LIMIT " + Math.max(1, limit));
         return decisionMapper.selectList(wrapper);
     }
 

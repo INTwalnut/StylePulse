@@ -1,5 +1,6 @@
 package com.stylepulse.infrastructure.capacity.repository;
 
+import com.stylepulse.domain.capacity.model.result.SlotScheduleResult;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.stylepulse.common.result.ResultDO;
@@ -55,6 +56,12 @@ public class CapacityRepositoryImpl implements CapacityRepository {
     private final CapacitySlotMapper slotMapper;
     private final CapacityHoldMapper holdMapper;
     private final StringRedisTemplate redis;
+    private static final DefaultRedisScript<Long> INITIALIZE = new DefaultRedisScript<>("""
+            if redis.call('exists', KEYS[1]) == 1 then return 0 end
+            redis.call('hset', KEYS[1], 'total', ARGV[1], 'used', ARGV[2])
+            redis.call('expire', KEYS[1], ARGV[3])
+            return 1
+            """, Long.class);
     private final DefaultRedisScript<Long> reserveScript;
     private final DefaultRedisScript<Long> releaseScript;
 
@@ -232,10 +239,9 @@ public class CapacityRepositoryImpl implements CapacityRepository {
             return false;
         }
         int used = usedFromDb(slotKey);
-        redis.opsForHash().put(key, "total", String.valueOf(po.getTotalQty()));
-        redis.opsForHash().put(key, "used", String.valueOf(used));
-        redis.expire(key, SLOT_TTL);
-        log.info("产能槽从 DB 重建, slot={}, total={}, used={}", slotKey, po.getTotalQty(), used);
+        // 多个请求同时读到空槽时，后到的旧快照不得覆盖已开始的预占。
+        redis.execute(INITIALIZE, List.of(key), String.valueOf(po.getTotalQty()),
+                String.valueOf(used), String.valueOf(SLOT_TTL.toSeconds()));
         return true;
     }
 
@@ -277,6 +283,27 @@ public class CapacityRepositoryImpl implements CapacityRepository {
         } catch (Throwable e) {
             // 回滚失败只能告警：理论上会留下少量幽灵占用，靠定时对账修正
             log.error("回滚 Redis 占用量失败, key={}, qty={}", key, qty, e);
+        }
+    }
+
+    @Override
+    public ResultDO<List<SlotScheduleResult>> querySchedule() {
+        try {
+            var slots = slotMapper.selectList(new LambdaQueryWrapper<CapacitySlotPO>()
+                    .orderByAsc(CapacitySlotPO::getBizDate, CapacitySlotPO::getFactoryId, CapacitySlotPO::getLineId));
+            var holds = holdMapper.selectList(new LambdaQueryWrapper<CapacityHoldPO>().orderByDesc(CapacityHoldPO::getId))
+                    .stream().collect(java.util.stream.Collectors.groupingBy(CapacityHoldPO::getSlotKey));
+            List<SlotScheduleResult> schedule = new ArrayList<>();
+            for (var s : slots) {
+                String key = s.getFactoryId() + ":" + s.getLineId() + ":" + s.getBizDate();
+                var records = holds.getOrDefault(key, List.of()).stream().map(h -> new SlotScheduleResult.Hold(
+                        h.getHoldId(), h.getDecisionId(), h.getStatus(), h.getQty(), h.getExpireAt())).toList();
+                schedule.add(new SlotScheduleResult(s.getFactoryId(), s.getLineId(), s.getBizDate(), s.getTotalQty(), records));
+            }
+            return ResultDO.buildSuccessResult(schedule);
+        } catch (RuntimeException e) {
+            log.error("查询产能排期失败", e);
+            return ResultDO.buildFailResult("SCHEDULE_UNAVAILABLE", "查询排期失败");
         }
     }
 }

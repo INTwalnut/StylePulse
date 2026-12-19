@@ -87,31 +87,9 @@ public class SalesWatermarkRepositoryImpl implements SalesWatermarkRepository {
 
     @Override
     public ResultDO<Integer> sumWindow(SalesWindowQuery query) {
-        try {
-            String expKey = KEY_EXP + query.getStyleId();
-            // 第一步：按 score 区间取出窗口内的桶
-            Set<String> buckets = redis.opsForZSet()
-                    .rangeByScore(expKey, query.getFromBucket(), query.getToBucket());
-            if (buckets == null || buckets.isEmpty()) {
-                return ResultDO.buildSuccessResult(0);
-            }
-            // 第二步：批量取这些桶的计数。用 HMGET 而不是逐个 HGET，减少往返
-            List<Object> fields = new ArrayList<>(buckets);
-            List<Object> values = redis.opsForHash().multiGet(KEY_BUCKET + query.getStyleId(), fields);
-
-            int total = 0;
-            if (values != null) {
-                for (Object value : values) {
-                    if (value != null) {
-                        total += Integer.parseInt(String.valueOf(value));
-                    }
-                }
-            }
-            return ResultDO.buildSuccessResult(total);
-        } catch (Throwable e) {
-            log.error("窗口汇总异常, query={}", query, e);
-            return ResultDO.buildFailResult("SYSTEM_ERROR", "窗口汇总失败");
-        }
+        ResultDO<Map<Long, Integer>> buckets = readBuckets(query);
+        if (!buckets.isSuccess()) return ResultDO.buildFailResult(buckets.getCode(), buckets.getMsg());
+        return ResultDO.buildSuccessResult(buckets.getData().values().stream().mapToInt(Integer::intValue).sum());
     }
 
     @Override
@@ -158,6 +136,27 @@ public class SalesWatermarkRepositoryImpl implements SalesWatermarkRepository {
         } catch (Throwable e) {
             log.error("记录迟到事件异常, eventId={}", eventId, e);
             return ResultDO.buildFailResult("SYSTEM_ERROR", "记录迟到事件失败");
+        }
+    }
+
+    @Override
+    public ResultDO<Map<Long, Integer>> readBuckets(SalesWindowQuery query) {
+        try {
+            Set<String> buckets = redis.opsForZSet().rangeByScore(KEY_EXP + query.getStyleId(),
+                    query.getFromBucket(), query.getToBucket());
+            if (buckets == null || buckets.isEmpty()) return ResultDO.buildSuccessResult(Map.of());
+            List<Object> fields = new ArrayList<>(buckets);
+            List<Object> values = redis.opsForHash().multiGet(KEY_BUCKET + query.getStyleId(), fields);
+            Map<Long, Integer> result = new HashMap<>();
+            for (int i = 0; values != null && i < values.size(); i++) {
+                if (values.get(i) != null) {
+                    result.put(Long.valueOf(fields.get(i).toString()), Integer.valueOf(values.get(i).toString()));
+                }
+            }
+            return ResultDO.buildSuccessResult(result);
+        } catch (RuntimeException e) {
+            log.error("读取销量趋势失败", e);
+            return ResultDO.buildFailResult("SALES_UNAVAILABLE", "销量数据暂不可用，请检查 Redis 连接");
         }
     }
 }

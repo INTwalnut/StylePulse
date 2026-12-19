@@ -1,5 +1,6 @@
 package com.stylepulse.domain.capacity.repository;
 
+import com.stylepulse.domain.capacity.model.result.SlotScheduleResult;
 import com.stylepulse.common.base.AggregateRepository;
 import com.stylepulse.common.result.ResultDO;
 import com.stylepulse.domain.capacity.model.aggregate.CapacitySlotAggregate;
@@ -39,4 +40,6 @@ public interface CapacityRepository extends AggregateRepository<CapacitySlotAggr
      * 一次失败的下发会永久占着产能，产能池会越来越少直到归零。</p>
      */
     ResultDO<List<String>> queryExpiredHoldIds(int limit);
+
+    ResultDO<List<SlotScheduleResult>> querySchedule();
 }

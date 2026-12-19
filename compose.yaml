@@ -1,0 +1,24 @@
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+  app:
+    image: eclipse-temurin:21-jre
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      SPRING_PROFILES_ACTIVE: demo
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_PORT: "6379"
+      JAVA_TOOL_OPTIONS: "-Duser.timezone=Asia/Shanghai"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./release/stylepulse.jar:/app/stylepulse.jar:ro
+    command: ["java", "-jar", "/app/stylepulse.jar"]

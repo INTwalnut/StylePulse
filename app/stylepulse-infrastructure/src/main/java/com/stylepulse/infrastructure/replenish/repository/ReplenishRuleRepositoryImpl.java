@@ -1,5 +1,7 @@
 package com.stylepulse.infrastructure.replenish.repository;
 
+import com.stylepulse.domain.replenish.model.param.RuleRevisionParam;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.stylepulse.common.result.ResultDO;
 import com.stylepulse.domain.replenish.model.aggregate.ReplenishRuleAggregate;
@@ -48,7 +50,7 @@ public class ReplenishRuleRepositoryImpl implements ReplenishRuleRepository {
      *
      * <p>失败时保留旧索引继续服务——这是"规则改坏了不该让系统停摆"的具体体现。</p>
      */
-    public void refresh() {
+    public synchronized void refresh() {
         try {
             ResultDO<List<ReplenishRuleAggregate>> all = queryAllEnabled();
             if (!all.isSuccess()) {
@@ -102,5 +104,48 @@ public class ReplenishRuleRepositoryImpl implements ReplenishRuleRepository {
             log.error("查询规则异常", e);
             return ResultDO.buildFailResult("SYSTEM_ERROR", "查询规则失败");
         }
+    }
+
+    @Override
+    public ResultDO<List<ReplenishRuleAggregate>> queryAll() {
+        try {
+            var rows = replenishRuleMapper.selectList(new LambdaQueryWrapper<ReplenishRulePO>()
+                    .orderByDesc(ReplenishRulePO::getPriority).orderByAsc(ReplenishRulePO::getId));
+            return ResultDO.buildSuccessResult(rows.stream().map(ReplenishRuleConverter::toAggregate).toList());
+        } catch (RuntimeException e) {
+            log.error("读取规则配置失败", e);
+            return ResultDO.buildFailResult("RULE_READ_FAILED", "无法读取规则");
+        }
+    }
+
+    /** 单实例演示项目。先建候选索引，CAS 成功才发布，避免使用可变的旧索引对象。 */
+    @Override
+    public synchronized ResultDO<Void> revise(RuleRevisionParam p) {
+        try {
+            var rows = replenishRuleMapper.selectList(new LambdaQueryWrapper<ReplenishRulePO>());
+            var rule = rows.stream().filter(r -> r.getId().equals(p.id())).findFirst().orElse(null);
+            if (rule == null) return ResultDO.buildFailResult("RULE_NOT_FOUND", "规则不存在");
+            if (rule.getRuleVersion() != p.version()) return conflict();
+            rule.setEnabled(p.enabled() ? 1 : 0);
+            rule.setPriority(p.priority());
+            rule.setCycleFactor(p.cycle());
+            rule.setGrowthFactor(p.growth());
+            rule.setMoq(p.moq());
+            rule.setMaxMultiplier(p.cap());
+            rule.setRuleVersion(p.version() + 1);
+            var next = ReplenishRuleIndex.build(rows.stream().map(ReplenishRuleConverter::toAggregate).toList());
+            int affected = replenishRuleMapper.update(rule, new LambdaUpdateWrapper<ReplenishRulePO>()
+                    .eq(ReplenishRulePO::getId, p.id()).eq(ReplenishRulePO::getRuleVersion, p.version()));
+            if (affected != 1) return conflict();
+            index = next;
+            return ResultDO.buildSuccessResult();
+        } catch (RuntimeException e) {
+            log.error("发布规则失败", e);
+            return ResultDO.buildFailResult("RULE_SAVE_FAILED", "发布规则失败");
+        }
+    }
+
+    private ResultDO<Void> conflict() {
+        return ResultDO.buildFailResult("VERSION_CONFLICT", "规则已被其他人修改，请刷新后再试");
     }
 }

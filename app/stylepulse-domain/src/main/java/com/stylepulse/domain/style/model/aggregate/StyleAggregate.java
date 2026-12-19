@@ -223,4 +223,16 @@ public class StyleAggregate extends BaseAggregate<Long> {
     public void setSizeCurve(SizeCurveValue sizeCurve) {
         this.sizeCurve = sizeCurve;
     }
+
+    public void adjustStock(java.util.Map<Long, Integer> stocks) {
+        if (stocks.size() != skus.size() || skus.stream().anyMatch(s -> !stocks.containsKey(s.getId()))) {
+            throw new AggregateException("SKU_MISMATCH", "尺码列表已变化，请刷新");
+        }
+        for (var sku : skus) {
+            Integer qty = stocks.get(sku.getId());
+            if (qty == null || qty < 0) throw new AggregateException("INVALID_STOCK", "库存不能小于零");
+            sku.setAvailableStock(com.stylepulse.common.field.Field.of(qty));
+        }
+        version++;
+    }
 }

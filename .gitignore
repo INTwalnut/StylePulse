@@ -19,3 +19,8 @@ logs/
 *.log
 # Archify 工作目录
 .archify/
+
+web/node_modules/
+web/dist/
+release/
+screenshots/

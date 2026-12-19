@@ -1,5 +1,6 @@
 package com.stylepulse.domain.replenish.repository;
 
+import com.stylepulse.domain.replenish.model.param.RuleRevisionParam;
 import com.stylepulse.common.base.AggregateRepository;
 import com.stylepulse.common.result.ResultDO;
 import com.stylepulse.domain.replenish.model.aggregate.ReplenishRuleAggregate;
@@ -26,4 +27,7 @@ public interface ReplenishRuleRepository extends AggregateRepository<ReplenishRu
 
     /** 查询全部启用规则，供索引重建使用 */
     ResultDO<List<ReplenishRuleAggregate>> queryAllEnabled();
+
+    ResultDO<List<ReplenishRuleAggregate>> queryAll();
+    ResultDO<Void> revise(RuleRevisionParam param);
 }

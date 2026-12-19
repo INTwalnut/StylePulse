@@ -36,4 +36,6 @@ public interface SalesWatermarkRepository extends AggregateRepository<SalesWater
 
     /** 记录迟到事件，供日批对账时补偿 */
     ResultDO<Void> markLateEvent(String eventId, Long styleId);
+
+    ResultDO<java.util.Map<Long, Integer>> readBuckets(SalesWindowQuery query);
 }

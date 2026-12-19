@@ -166,6 +166,7 @@ public class ReplenishDecisionAppServiceImpl implements ReplenishDecisionAppServ
 
             ResultDO<ReplenishDecisionResult> openResult = replenishDomainService.openDecision(openParam);
             if (!openResult.isSuccess()) {
+                org.springframework.transaction.interceptor.TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
                 return ResultDO.buildFailResult(openResult.getCode(), openResult.getMsg());
             }
             ReplenishDecisionResult decision = openResult.getData();
@@ -187,6 +188,7 @@ public class ReplenishDecisionAppServiceImpl implements ReplenishDecisionAppServ
             return ResultDO.buildSuccessResult(ReplenishAssembler.toOpenDecisionDTO(decision));
 
         } catch (Throwable e) {
+            org.springframework.transaction.interceptor.TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             log.error("开返单决策异常, styleId={}", requestDTO.getStyleId(), e);
             return ResultDO.buildFailResult("SYSTEM_ERROR", "系统异常");
         }
