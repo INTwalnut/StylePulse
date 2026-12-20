@@ -73,8 +73,8 @@ public class CapacityDomainServiceImpl implements CapacityDomainService {
             }
             int released = 0;
             for (String holdId : expiredResult.getData()) {
-                ResultDO<Void> result = capacityRepository.release(holdId);
-                if (result.isSuccess()) {
+                ResultDO<Boolean> result = capacityRepository.releaseExpired(holdId);
+                if (result.isSuccess() && Boolean.TRUE.equals(result.getData())) {
                     released++;
                 }
             }

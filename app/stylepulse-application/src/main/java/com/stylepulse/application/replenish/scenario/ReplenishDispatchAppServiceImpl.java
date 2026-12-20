@@ -13,6 +13,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
+import java.util.regex.Pattern;
 
 /**
  * 生产指令补投服务（本地消息表的消费端）。
@@ -27,6 +28,8 @@ import java.util.List;
 public class ReplenishDispatchAppServiceImpl {
 
     private static final Logger log = LoggerFactory.getLogger(ReplenishDispatchAppServiceImpl.class);
+
+    private static final Pattern BIZ_DATE = Pattern.compile(";bizDate=([0-9]{4}-[0-9]{2}-[0-9]{2});totalQty=");
 
     /** 单次补投上限，避免一个坏掉的工厂拖垮整个任务 */
     private static final int BATCH_SIZE = 50;
@@ -49,6 +52,50 @@ public class ReplenishDispatchAppServiceImpl {
         this.factoryOrderPort = factoryOrderPort;
     }
 
+    /** 首次投递和补投共用。SENT 后只重试本地状态，绝不提前 ACK。 */
+    ResultDO<Void> dispatch(String msgId, FactoryOrderCommand command) {
+        ResultDO<Void> sent = factoryOrderPort.dispatch(command);
+        if (!sent.isSuccess()) {
+            return ResultDO.buildFailResult("DISPATCH_FAILED", "工厂下发失败，已保留产能等待重试");
+        }
+        ResultDO<Void> recorded = dispatchMessageRepository.markSent(msgId);
+        if (!recorded.isSuccess()) {
+            return recorded;
+        }
+        return finishDispatch(msgId, command.getDecisionId());
+    }
+
+    private ResultDO<Void> finishDispatch(String msgId, Long decisionId) {
+        ResultDO<Void> marked = replenishDomainService.markDispatched(decisionId);
+        if (!marked.isSuccess()) {
+            return marked;
+        }
+        return dispatchMessageRepository.markAck(msgId);
+    }
+
+    private ResultDO<Void> retry(DispatchMessageResult message) {
+        ResultDO<ReplenishDecisionResult> result = replenishDomainService.queryDecision(message.getDecisionId());
+        if (!result.isSuccess() || result.getData() == null) {
+            return ResultDO.buildFailResult("DECISION_READ_FAILED", "无法读取待补投决策");
+        }
+        ReplenishDecisionResult decision = result.getData();
+        if (!"APPROVED".equals(decision.getStatus())) {
+            // 已下发或已结束的决策不再向工厂投递。
+            return dispatchMessageRepository.markAck(message.getMsgId());
+        }
+        if (message.isSent()) {
+            return finishDispatch(message.getMsgId(), message.getDecisionId());
+        }
+        // 跨日重试仍使用原来锁定的产能日期。
+        var date = BIZ_DATE.matcher(message.getPayload());
+        if (!date.find()) {
+            return ResultDO.buildFailResult("INVALID_MESSAGE", "补投消息缺少排产日");
+        }
+        FactoryOrderCommand command = commandAssembler.build(decision);
+        command.setBizDate(date.group(1));
+        return dispatch(message.getMsgId(), command);
+    }
+
     /**
      * 补投一批待发消息。
      *
@@ -64,35 +111,18 @@ public class ReplenishDispatchAppServiceImpl {
         int success = 0;
         for (DispatchMessageResult message : pendingResult.getData()) {
             try {
-                ResultDO<ReplenishDecisionResult> decisionResult =
-                        replenishDomainService.queryDecision(message.getDecisionId());
-                if (!decisionResult.isSuccess() || decisionResult.getData() == null) {
-                    // 决策单没了（被删或数据异常），消息只能作废，否则会永远重试
-                    dispatchMessageRepository.markAck(message.getMsgId());
-                    log.warn("补偿消息对应的决策单不存在，作废消息, msgId={}", message.getMsgId());
-                    continue;
-                }
-
-                ReplenishDecisionResult decision = decisionResult.getData();
-                if (!"APPROVED".equals(decision.getStatus())) {
-                    // 已经是下发/生产/到仓等状态，说明首次其实成功了，只是没收到 ACK
-                    dispatchMessageRepository.markAck(message.getMsgId());
-                    continue;
-                }
-
-                FactoryOrderCommand command = commandAssembler.build(decision);
-                ResultDO<Void> dispatchResult = factoryOrderPort.dispatch(command);
-                if (dispatchResult.isSuccess()) {
-                    dispatchMessageRepository.markSent(message.getMsgId());
-                    dispatchMessageRepository.markAck(message.getMsgId());
-                    replenishDomainService.markDispatched(decision.getDecisionId());
+                ResultDO<Void> result = retry(message);
+                if (result.isSuccess()) {
                     success++;
-                } else {
-                    dispatchMessageRepository.markFailed(message.getMsgId(), RETRY_DELAY_SECONDS);
+                    continue;
                 }
-            } catch (Throwable e) {
+                log.warn("补投失败, msgId={}, msg={}", message.getMsgId(), result.getMsg());
+            } catch (RuntimeException e) {
                 log.error("补偿投递异常, msgId={}", message.getMsgId(), e);
-                dispatchMessageRepository.markFailed(message.getMsgId(), RETRY_DELAY_SECONDS);
+            }
+            ResultDO<Void> delayed = dispatchMessageRepository.markFailed(message.getMsgId(), RETRY_DELAY_SECONDS);
+            if (!delayed.isSuccess()) {
+                log.error("设置补投时间失败, msgId={}, msg={}", message.getMsgId(), delayed.getMsg());
             }
         }
         if (success > 0) {

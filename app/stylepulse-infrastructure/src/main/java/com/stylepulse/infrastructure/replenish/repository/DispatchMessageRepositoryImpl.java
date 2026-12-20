@@ -45,7 +45,8 @@ public class DispatchMessageRepositoryImpl implements DispatchMessageRepository 
             po.setPayload(payload);
             po.setStatus(LocalMessagePO.STATUS_INIT);
             po.setRetryCount(0);
-            po.setNextRetryAt(LocalDateTime.now());
+            // 给首次同步下发留出时间，避免定时任务同时补投。
+            po.setNextRetryAt(LocalDateTime.now().plusSeconds(60));
             localMessageMapper.insert(po);
             return ResultDO.buildSuccessResult();
         } catch (Throwable e) {
@@ -68,7 +69,8 @@ public class DispatchMessageRepositoryImpl implements DispatchMessageRepository 
             for (LocalMessagePO po : pos) {
                 result.add(new DispatchMessageResult(
                         po.getMsgId(), po.getBizId(), po.getPayload(),
-                        po.getRetryCount() == null ? 0 : po.getRetryCount()));
+                        po.getRetryCount() == null ? 0 : po.getRetryCount(),
+                        LocalMessagePO.STATUS_SENT.equals(po.getStatus())));
             }
             return ResultDO.buildSuccessResult(result);
         } catch (Throwable e) {
@@ -109,9 +111,13 @@ public class DispatchMessageRepositoryImpl implements DispatchMessageRepository 
 
     private ResultDO<Void> updateStatus(String msgId, String status) {
         try {
-            localMessageMapper.update(null, new LambdaUpdateWrapper<LocalMessagePO>()
+            int changed = localMessageMapper.update(null, new LambdaUpdateWrapper<LocalMessagePO>()
                     .eq(LocalMessagePO::getMsgId, msgId)
+                    .ne(LocalMessagePO.STATUS_SENT.equals(status), LocalMessagePO::getStatus, LocalMessagePO.STATUS_ACK)
                     .set(LocalMessagePO::getStatus, status));
+            if (changed != 1) {
+                return ResultDO.buildFailResult("MSG_NOT_UPDATED", "消息不存在或状态已改变");
+            }
             return ResultDO.buildSuccessResult();
         } catch (Throwable e) {
             log.error("更新消息状态异常, msgId={}, status={}", msgId, status, e);

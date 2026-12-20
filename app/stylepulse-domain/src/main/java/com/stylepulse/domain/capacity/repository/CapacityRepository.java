@@ -30,6 +30,9 @@ public interface CapacityRepository extends AggregateRepository<CapacitySlotAggr
     /** 释放预占（超时回收或主动取消） */
     ResultDO<Void> release(String holdId);
 
+    /** 仅回收到期的预占，返回本次是否真正释放。 */
+    ResultDO<Boolean> releaseExpired(String holdId);
+
     /** 加载槽位账本 */
     ResultDO<CapacitySlotAggregate> querySlot(String slotKey);
 

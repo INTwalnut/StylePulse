@@ -14,6 +14,8 @@ import com.stylepulse.client.replenish.res.ApproveDecisionResponseDTO;
 import com.stylepulse.client.replenish.res.DiagnoseStyleResponseDTO;
 import com.stylepulse.client.replenish.res.OpenDecisionResponseDTO;
 import com.stylepulse.common.result.ResultDO;
+import com.stylepulse.domain.capacity.repository.CapacityRepository;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -66,6 +68,12 @@ class StylePulseEndToEndTest {
     @Autowired
     private StringRedisTemplate redisTemplate;
 
+    @Autowired
+    private CapacityRepository holds;
+
+    @Autowired
+    private JdbcTemplate jdbc;
+
     @BeforeEach
     void cleanUp() {
         // Redis 不可用则跳过整个集成测试
@@ -76,6 +84,9 @@ class StylePulseEndToEndTest {
         redisTemplate.delete(List.of(
                 "wm:bucket:1", "wm:exp:1", "wm:meta:1", "wm:late:1",
                 "evt:it-e1", "evt:it-e2", "evt:it-e3", "evt:it-e4",
+                "cap:1:1:" + LocalDate.now().plusDays(8),
+                "cap:1:1:" + LocalDate.now().plusDays(9),
+                "cap:1:1:" + LocalDate.now().plusDays(10),
                 "cap:1:1:" + LocalDate.now().plusDays(6),
                 "cap:1:1:" + LocalDate.now().plusDays(7)));
     }
@@ -131,6 +142,69 @@ class StylePulseEndToEndTest {
         assertThat(approveResult.getData().getStatus()).isEqualTo("DISPATCHED");
         assertThat(approveResult.getData().getCapacityHoldId()).isNotBlank();
         assertThat(approveResult.getData().getDispatched()).isTrue();
+    }
+
+    private String reserve(int days, int qty) {
+        ReserveCapacityRequestDTO req = new ReserveCapacityRequestDTO();
+        req.setFactoryId(1L);
+        req.setLineId(1L);
+        req.setBizDate(LocalDate.now().plusDays(days).toString());
+        req.setQty(qty);
+        var result = capacityAppService.reserveCapacity(req);
+        assertThat(result.isSuccess()).isTrue();
+        assertThat(result.getData().isSuccess()).isTrue();
+        return result.getData().getHoldId();
+    }
+
+    private int used(int days) {
+        return parseInt(redisTemplate.opsForHash().get("cap:1:1:" + LocalDate.now().plusDays(days), "used"));
+    }
+
+    @Test
+    void expiredHoldCannotBeConfirmedBeforeNextSweep() {
+        String id = reserve(8, 100);
+        jdbc.update("UPDATE t_capacity_hold SET expire_at = DATEADD('MINUTE', -1, CURRENT_TIMESTAMP) WHERE hold_id = ?", id);
+        assertThat(holds.confirm(id).getCode()).isEqualTo("HOLD_EXPIRED");
+        assertThat(holds.releaseExpired(id).getData()).isTrue();
+        assertThat(holds.releaseExpired(id).getData()).isFalse();
+        assertThat(holds.confirm(id).getCode()).isEqualTo("HOLD_RELEASED");
+        assertThat(used(8)).isZero();
+    }
+
+    @Test
+    void sweepSkipsLiveAndConfirmedHolds() {
+        String id = reserve(9, 100);
+        assertThat(holds.releaseExpired(id).getData()).isFalse();
+        assertThat(holds.confirm(id).isSuccess()).isTrue();
+        assertThat(holds.confirm(id).isSuccess()).isTrue();
+        assertThat(holds.releaseExpired(id).getData()).isFalse();
+        assertThat(holds.release(id).getCode()).isEqualTo("HOLD_CONFIRMED");
+        assertThat(used(9)).isEqualTo(100);
+    }
+
+    @Test
+    void concurrentReleaseMustLeaveOtherHoldsIntact() throws Exception {
+        reserve(10, 300);
+        String id = reserve(10, 100);
+        ExecutorService pool = Executors.newFixedThreadPool(3);
+        CountDownLatch start = new CountDownLatch(1);
+        try {
+            List<Future<Boolean>> results = new ArrayList<>();
+            for (int i = 0; i < 3; i++) {
+                results.add(pool.submit(() -> {
+                    start.await();
+                    return holds.release(id).isSuccess();
+                }));
+            }
+            start.countDown();
+            for (Future<Boolean> result : results) {
+                assertThat(result.get(10, TimeUnit.SECONDS)).isTrue();
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        assertThat(used(10)).isEqualTo(300);
+        assertThat(holds.confirm(id).getCode()).isEqualTo("HOLD_RELEASED");
     }
 
     @Test

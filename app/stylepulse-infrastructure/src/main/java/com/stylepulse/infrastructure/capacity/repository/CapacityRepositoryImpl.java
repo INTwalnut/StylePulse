@@ -19,6 +19,7 @@ import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
@@ -53,6 +54,7 @@ public class CapacityRepositoryImpl implements CapacityRepository {
     /** 槽位缓存有效期：到期后从 DB 重建，避免长期漂移 */
     private static final Duration SLOT_TTL = Duration.ofDays(2);
 
+    private final TransactionTemplate transactions;
     private final CapacitySlotMapper slotMapper;
     private final CapacityHoldMapper holdMapper;
     private final StringRedisTemplate redis;
@@ -67,7 +69,9 @@ public class CapacityRepositoryImpl implements CapacityRepository {
 
     public CapacityRepositoryImpl(CapacitySlotMapper slotMapper,
                                   CapacityHoldMapper holdMapper,
-                                  StringRedisTemplate redis) {
+                                  StringRedisTemplate redis,
+                                  TransactionTemplate transactions) {
+        this.transactions = transactions;
         this.slotMapper = slotMapper;
         this.holdMapper = holdMapper;
         this.redis = redis;
@@ -119,7 +123,7 @@ public class CapacityRepositoryImpl implements CapacityRepository {
                 hold.setQty(param.getQty());
                 hold.setDecisionId(param.getDecisionId());
                 hold.setStatus(CapacityHoldPO.STATUS_RESERVED);
-                hold.setExpireAt(LocalDateTime.now().plusMinutes(30));
+                hold.setExpireAt(LocalDateTime.now().plus(HOLD_TTL));
                 holdMapper.insert(hold);
             } catch (Throwable e) {
                 log.error("预占记账失败，回滚 Redis, slot={}, qty={}", slotKey, param.getQty(), e);
@@ -138,6 +142,15 @@ public class CapacityRepositoryImpl implements CapacityRepository {
     @Override
     public ResultDO<Void> confirm(String holdId) {
         try {
+            int changed = holdMapper.update(null, new LambdaUpdateWrapper<CapacityHoldPO>()
+                    .eq(CapacityHoldPO::getHoldId, holdId)
+                    .eq(CapacityHoldPO::getStatus, CapacityHoldPO.STATUS_RESERVED)
+                    .gt(CapacityHoldPO::getExpireAt, LocalDateTime.now())
+                    .set(CapacityHoldPO::getStatus, CapacityHoldPO.STATUS_CONFIRMED)
+                    .set(CapacityHoldPO::getExpireAt, null));
+            if (changed == 1) {
+                return ResultDO.buildSuccessResult();
+            }
             CapacityHoldPO hold = selectHold(holdId);
             if (hold == null) {
                 return ResultDO.buildFailResult("HOLD_NOT_FOUND", "预占凭证不存在");
@@ -149,12 +162,7 @@ public class CapacityRepositoryImpl implements CapacityRepository {
             if (CapacityHoldPO.STATUS_RELEASED.equals(hold.getStatus())) {
                 return ResultDO.buildFailResult("HOLD_RELEASED", "预占已释放，无法确认");
             }
-            holdMapper.update(null, new LambdaUpdateWrapper<CapacityHoldPO>()
-                    .eq(CapacityHoldPO::getHoldId, holdId)
-                    .set(CapacityHoldPO::getStatus, CapacityHoldPO.STATUS_CONFIRMED)
-                    // 确认后不再超时回收，把到期时间清空
-                    .set(CapacityHoldPO::getExpireAt, null));
-            return ResultDO.buildSuccessResult();
+            return ResultDO.buildFailResult("HOLD_EXPIRED", "预占已过期，无法确认");
         } catch (Throwable e) {
             log.error("产能确认异常, holdId={}", holdId, e);
             return ResultDO.buildFailResult("SYSTEM_ERROR", "产能确认异常");
@@ -163,23 +171,43 @@ public class CapacityRepositoryImpl implements CapacityRepository {
 
     @Override
     public ResultDO<Void> release(String holdId) {
+        ResultDO<Boolean> result = releaseReserved(holdId, false);
+        return result.isSuccess() ? ResultDO.buildSuccessResult()
+                : ResultDO.buildFailResult(result.getCode(), result.getMsg());
+    }
+
+    @Override
+    public ResultDO<Boolean> releaseExpired(String holdId) {
+        return releaseReserved(holdId, true);
+    }
+
+    private ResultDO<Boolean> releaseReserved(String holdId, boolean expiredOnly) {
         try {
-            CapacityHoldPO hold = selectHold(holdId);
-            if (hold == null) {
-                return ResultDO.buildFailResult("HOLD_NOT_FOUND", "预占凭证不存在");
-            }
-            if (CapacityHoldPO.STATUS_RELEASED.equals(hold.getStatus())) {
-                // 幂等：重复释放直接成功，不能重复扣减 Redis
-                return ResultDO.buildSuccessResult();
-            }
-
-            String key = CAP_KEY_PREFIX + hold.getSlotKey();
-            redis.execute(releaseScript, List.of(key), String.valueOf(hold.getQty()));
-
-            holdMapper.update(null, new LambdaUpdateWrapper<CapacityHoldPO>()
-                    .eq(CapacityHoldPO::getHoldId, holdId)
-                    .set(CapacityHoldPO::getStatus, CapacityHoldPO.STATUS_RELEASED));
-            return ResultDO.buildSuccessResult();
+            return transactions.execute(tx -> {
+                // 只有抢到 RESERVED 状态的事务才有权扣减 Redis。回收时再次检查期限。
+                int changed = holdMapper.update(null, new LambdaUpdateWrapper<CapacityHoldPO>()
+                        .eq(CapacityHoldPO::getHoldId, holdId)
+                        .eq(CapacityHoldPO::getStatus, CapacityHoldPO.STATUS_RESERVED)
+                        .le(expiredOnly, CapacityHoldPO::getExpireAt, LocalDateTime.now())
+                        .set(CapacityHoldPO::getStatus, CapacityHoldPO.STATUS_RELEASED));
+                CapacityHoldPO hold = selectHold(holdId);
+                if (hold == null) {
+                    return ResultDO.buildFailResult("HOLD_NOT_FOUND", "预占凭证不存在");
+                }
+                if (changed == 0) {
+                    if (!expiredOnly && CapacityHoldPO.STATUS_CONFIRMED.equals(hold.getStatus())) {
+                        return ResultDO.buildFailResult("HOLD_CONFIRMED", "已确认的产能不能释放");
+                    }
+                    return ResultDO.buildSuccessResult(false);
+                }
+                Long used = redis.execute(releaseScript, List.of(CAP_KEY_PREFIX + hold.getSlotKey()),
+                        String.valueOf(hold.getQty()), holdId);
+                if (used == null) {
+                    tx.setRollbackOnly();
+                    return ResultDO.buildFailResult("CAPACITY_UNAVAILABLE", "产能释放失败");
+                }
+                return ResultDO.buildSuccessResult(true);
+            });
         } catch (Throwable e) {
             log.error("产能释放异常, holdId={}", holdId, e);
             return ResultDO.buildFailResult("SYSTEM_ERROR", "产能释放异常");
@@ -206,7 +234,7 @@ public class CapacityRepositoryImpl implements CapacityRepository {
             List<CapacityHoldPO> holds = holdMapper.selectList(new LambdaQueryWrapper<CapacityHoldPO>()
                     .eq(CapacityHoldPO::getStatus, CapacityHoldPO.STATUS_RESERVED)
                     .isNotNull(CapacityHoldPO::getExpireAt)
-                    .lt(CapacityHoldPO::getExpireAt, LocalDateTime.now())
+                    .le(CapacityHoldPO::getExpireAt, LocalDateTime.now())
                     .orderByAsc(CapacityHoldPO::getId)
                     .last("LIMIT " + Math.max(1, limit)));
             List<String> ids = new ArrayList<>(holds.size());

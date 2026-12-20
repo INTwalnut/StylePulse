@@ -4,7 +4,6 @@ import com.stylepulse.application.replenish.assembler.FactoryOrderCommandAssembl
 import com.stylepulse.application.replenish.assembler.ReplenishAssembler;
 import com.stylepulse.application.replenish.model.DiagnosisInternalDTO;
 import com.stylepulse.application.replenish.port.FactoryOrderCommand;
-import com.stylepulse.application.replenish.port.FactoryOrderPort;
 import com.stylepulse.client.replenish.ReplenishDecisionAppService;
 import com.stylepulse.client.replenish.req.ApproveDecisionRequestDTO;
 import com.stylepulse.client.replenish.req.OpenDecisionRequestDTO;
@@ -37,6 +36,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -48,7 +48,7 @@ import java.util.List;
  * <p>它把四个上下文串成一条链，每一步都只做"调用 + 判断返回值"：</p>
  * <pre>
  * 开单：    查款 → 诊断(metric+rule) → 拆量(纯计算) → 落决策单(replenish) → 推进款阶段(style)
- * 审批：    审批(replenish) → 预占产能(capacity) → 写本地消息 → 下发工厂 → 确认产能 → 标记已下发
+ * 审批：    审批(replenish) → 预占产能(capacity) → 写本地消息并确认产能 → 下发工厂 → 标记已下发
  * </pre>
  *
  * <p><b>为什么不把这些写进领域服务</b>：跨上下文编排是不稳定的（今天顺序是这样，
@@ -74,7 +74,8 @@ public class ReplenishDecisionAppServiceImpl implements ReplenishDecisionAppServ
     private final ReplenishDomainService replenishDomainService;
     private final CapacityDomainService capacityDomainService;
     private final DispatchMessageRepository dispatchMessageRepository;
-    private final FactoryOrderPort factoryOrderPort;
+    private final ReplenishDispatchAppServiceImpl dispatchService;
+    private final TransactionTemplate transactions;
     private final FactoryOrderCommandAssembler commandAssembler;
 
     public ReplenishDecisionAppServiceImpl(StyleRepository styleRepository,
@@ -84,7 +85,8 @@ public class ReplenishDecisionAppServiceImpl implements ReplenishDecisionAppServ
                                            ReplenishDomainService replenishDomainService,
                                            CapacityDomainService capacityDomainService,
                                            DispatchMessageRepository dispatchMessageRepository,
-                                           FactoryOrderPort factoryOrderPort,
+                                           ReplenishDispatchAppServiceImpl dispatchService,
+                                           TransactionTemplate transactions,
                                            FactoryOrderCommandAssembler commandAssembler) {
         this.styleRepository = styleRepository;
         this.styleDomainService = styleDomainService;
@@ -93,7 +95,8 @@ public class ReplenishDecisionAppServiceImpl implements ReplenishDecisionAppServ
         this.replenishDomainService = replenishDomainService;
         this.capacityDomainService = capacityDomainService;
         this.dispatchMessageRepository = dispatchMessageRepository;
-        this.factoryOrderPort = factoryOrderPort;
+        this.dispatchService = dispatchService;
+        this.transactions = transactions;
         this.commandAssembler = commandAssembler;
     }
 
@@ -226,50 +229,45 @@ public class ReplenishDecisionAppServiceImpl implements ReplenishDecisionAppServ
             ResultDO<ReserveCapacityResult> reserveResult =
                     capacityDomainService.reserve(buildReserveParam(decision));
             if (!reserveResult.isSuccess()) {
-                return ResultDO.buildFailResult(reserveResult.getCode(), reserveResult.getMsg());
+                return pendingAfterFailure(decision, reserveResult);
             }
             ReserveCapacityResult capacity = reserveResult.getData();
             if (!capacity.isSuccess()) {
-                replenishDomainService.markPendingCapacity(decision.getDecisionId());
-                ResultDO<ReplenishDecisionResult> latest =
-                        replenishDomainService.queryDecision(decision.getDecisionId());
-                return ResultDO.buildSuccessResult(ReplenishAssembler.toApproveDTO(
-                        latest.isSuccess() ? latest.getData() : decision, null, false));
+                ResultDO<Void> pending = replenishDomainService.markPendingCapacity(decision.getDecisionId());
+                if (!pending.isSuccess()) {
+                    return ResultDO.buildFailResult(pending.getCode(), pending.getMsg());
+                }
+                return approvalResult(decision.getDecisionId(), null, false);
             }
 
-            // 2. 写本地消息（先落库再下发，保证"决定要发"这件事不会丢）
+            // 产能确认和消息入库必须一起提交，避免补投任务读到没有产能的指令。
             FactoryOrderCommand command = commandAssembler.build(decision);
             String msgId = decision.getDecisionId() + "-" + System.currentTimeMillis();
-            ResultDO<Void> saveMsgResult = dispatchMessageRepository.savePending(
-                    msgId, decision.getDecisionId(), command.toPayload());
-            if (!saveMsgResult.isSuccess()) {
-                // 消息写不进去就等于发了也可能丢，直接释放产能，让决策单停在已批准状态可重试
-                capacityDomainService.release(capacity.getHoldId());
-                return ResultDO.buildFailResult(saveMsgResult.getCode(), saveMsgResult.getMsg());
+            ResultDO<Void> prepared = transactions.execute(tx -> {
+                ResultDO<Void> result = dispatchMessageRepository.savePending(
+                        msgId, decision.getDecisionId(), command.toPayload());
+                if (result.isSuccess()) {
+                    result = capacityDomainService.confirm(buildConfirmParam(capacity.getHoldId()));
+                }
+                if (!result.isSuccess()) {
+                    tx.setRollbackOnly();
+                }
+                return result;
+            });
+            if (!prepared.isSuccess()) {
+                ResultDO<Void> released = capacityDomainService.release(capacity.getHoldId());
+                if (!released.isSuccess()) {
+                    log.error("审批预占回滚失败, holdId={}, msg={}", capacity.getHoldId(), released.getMsg());
+                }
+                return pendingAfterFailure(decision, prepared);
             }
 
-            // 3. 下发工厂
-            ResultDO<Void> dispatchResult = factoryOrderPort.dispatch(command);
-            if (!dispatchResult.isSuccess()) {
-                // 下发失败：释放产能 + 标记消息待重试。绝不保留"占了产能但没下发"的状态
-                capacityDomainService.release(capacity.getHoldId());
-                dispatchMessageRepository.markFailed(msgId, 30);
-                log.warn("生产指令下发失败，已释放产能待重试, decisionId={}, msg={}",
-                        decision.getDecisionId(), dispatchResult.getMsg());
-                return ResultDO.buildFailResult("DISPATCH_FAILED", "生产指令下发失败，已进入重试队列");
+            // 此时消息已持久化，工厂超时也要保留产能，供同一决策安全补投。
+            ResultDO<Void> sent = dispatchService.dispatch(msgId, command);
+            if (!sent.isSuccess()) {
+                return ResultDO.buildFailResult(sent.getCode(), sent.getMsg());
             }
-
-            // 4. 成功：确认产能 + 标记已下发 + 消息置为已确认
-            capacityDomainService.confirm(
-                    buildConfirmParam(capacity.getHoldId()));
-            replenishDomainService.markDispatched(decision.getDecisionId());
-            dispatchMessageRepository.markSent(msgId);
-            dispatchMessageRepository.markAck(msgId);
-
-            ResultDO<ReplenishDecisionResult> latest =
-                    replenishDomainService.queryDecision(decision.getDecisionId());
-            return ResultDO.buildSuccessResult(ReplenishAssembler.toApproveDTO(
-                    latest.isSuccess() ? latest.getData() : decision, capacity.getHoldId(), true));
+            return approvalResult(decision.getDecisionId(), capacity.getHoldId(), true);
 
         } catch (Throwable e) {
             log.error("审批决策异常, decisionId={}", requestDTO.getDecisionId(), e);
@@ -280,6 +278,21 @@ public class ReplenishDecisionAppServiceImpl implements ReplenishDecisionAppServ
     // ------------------------------------------------------------------
     // 内部组装
     // ------------------------------------------------------------------
+
+    private ResultDO<ApproveDecisionResponseDTO> pendingAfterFailure(ReplenishDecisionResult decision,
+                                                                    ResultDO<?> failure) {
+        ResultDO<Void> pending = replenishDomainService.markPendingCapacity(decision.getDecisionId());
+        return pending.isSuccess() ? ResultDO.buildFailResult(failure.getCode(), failure.getMsg())
+                : ResultDO.buildFailResult(pending.getCode(), pending.getMsg());
+    }
+
+    private ResultDO<ApproveDecisionResponseDTO> approvalResult(Long decisionId, String holdId, boolean dispatched) {
+        ResultDO<ReplenishDecisionResult> latest = replenishDomainService.queryDecision(decisionId);
+        if (!latest.isSuccess() || latest.getData() == null) {
+            return ResultDO.buildFailResult("DECISION_READ_FAILED", "读取审批结果失败，请刷新核对");
+        }
+        return ResultDO.buildSuccessResult(ReplenishAssembler.toApproveDTO(latest.getData(), holdId, dispatched));
+    }
 
     private SizeAllocationParam buildAllocationParam(StyleAggregate style, DiagnosisInternalDTO diagnosis) {
         SizeAllocationParam param = new SizeAllocationParam();

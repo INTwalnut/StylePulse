@@ -17,12 +17,18 @@ public class DispatchMessageResult extends BaseResult {
     private final Long decisionId;
     private final String payload;
     private final int retryCount;
+    private final boolean sent;
 
-    public DispatchMessageResult(String msgId, Long decisionId, String payload, int retryCount) {
+    public DispatchMessageResult(String msgId, Long decisionId, String payload, int retryCount, boolean sent) {
         this.msgId = msgId;
         this.decisionId = decisionId;
         this.payload = payload;
         this.retryCount = retryCount;
+        this.sent = sent;
+    }
+
+    public boolean isSent() {
+        return sent;
     }
 
     public String getMsgId() {
